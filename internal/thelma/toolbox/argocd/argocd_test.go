@@ -61,7 +61,7 @@ func Test_SyncRelease(t *testing.T) {
 
 	_mocks.expectCmd("app", "diff", "leonardo-configs-dev", "--hard-refresh").Exits(1) // non-zero indicates a diff was detected
 
-	_mocks.expectCmd("app", "wait", "leonardo-configs-dev", "--operation", "--timeout", "300")
+	_mocks.expectCmd("app", "wait", "leonardo-configs-dev", "--operation", "--timeout", "900")
 
 	_mocks.expectCmd("app", "sync", "leonardo-configs-dev", "--retry-limit", "4", "--prune", "--timeout", "900")
 
@@ -72,7 +72,7 @@ func Test_SyncRelease(t *testing.T) {
 
 	_mocks.expectCmd("app", "diff", "leonardo-dev", "--hard-refresh").Exits(1) // non-zero indicates a diff was detected
 
-	_mocks.expectCmd("app", "wait", "leonardo-dev", "--operation", "--timeout", "300")
+	_mocks.expectCmd("app", "wait", "leonardo-dev", "--operation", "--timeout", "900")
 
 	_mocks.expectCmd("app", "sync", "leonardo-dev", "--retry-limit", "4", "--prune", "--timeout", "900")
 
@@ -151,6 +151,10 @@ func Test_isRetryableError(t *testing.T) {
 			msg: "rpc error: code = Canceled desc = context canceled",
 			exp: false,
 		},
+		{
+			msg: "rpc error: code = FailedPrecondition desc = another operation is already in progress",
+			exp: false,
+		},
 	}
 
 	for _, tc := range testCases {
@@ -159,6 +163,69 @@ func Test_isRetryableError(t *testing.T) {
 			assert.Equal(t, tc.exp, isRetryableError(err))
 		})
 	}
+}
+
+const syncConflictStderr = "rpc error: code = FailedPrecondition desc = another operation is already in progress"
+
+func Test_sync_WaitsForConflictingOperationAndRetries(t *testing.T) {
+	_mocks := setupMocks(t)
+	_argocd := _mocks.argocd
+	_argocd.cfg.SyncConflictRetryInterval = 0
+
+	// the first two syncs fail because another operation is in progress
+	_mocks.expectCmd("app", "sync", "consent-dev", "--retry-limit", "4", "--prune", "--timeout", "900").
+		WithStderr(syncConflictStderr).Exits(20).Once()
+	_mocks.expectCmd("app", "wait", "consent-dev", "--operation", "--timeout", "900").Once()
+	_mocks.expectCmd("app", "sync", "consent-dev", "--retry-limit", "4", "--prune", "--timeout", "900").
+		WithStderr(syncConflictStderr).Exits(20).Once()
+	_mocks.expectCmd("app", "wait", "consent-dev", "--operation", "--timeout", "900").Once()
+	// the third sync is successful
+	_mocks.expectCmd("app", "sync", "consent-dev", "--retry-limit", "4", "--prune", "--timeout", "900").Once()
+
+	require.NoError(t, _argocd.sync("consent-dev", SyncOptions{}))
+}
+
+func Test_sync_ConflictTimeout(t *testing.T) {
+	_mocks := setupMocks(t)
+	_argocd := _mocks.argocd
+	_argocd.cfg.SyncConflictRetryInterval = 0
+	_argocd.cfg.SyncConflictTimeoutSeconds = 0
+
+	_mocks.expectCmd("app", "sync", "consent-dev", "--retry-limit", "4", "--prune", "--timeout", "900").
+		WithStderr(syncConflictStderr).Exits(20).Once()
+
+	err := _argocd.sync("consent-dev", SyncOptions{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "timed out after 0 seconds waiting for another operation on consent-dev to complete")
+	assert.Contains(t, err.Error(), "another operation is already in progress")
+}
+
+func Test_sync_ConflictWaitTimeout(t *testing.T) {
+	_mocks := setupMocks(t)
+	_argocd := _mocks.argocd
+	_argocd.cfg.SyncConflictRetryInterval = 0
+
+	_mocks.expectCmd("app", "sync", "consent-dev", "--retry-limit", "4", "--prune", "--timeout", "900").
+		WithStderr(syncConflictStderr).Exits(20).Once()
+	// the wait times out; argocd reports this as a canceled context, which is not retried
+	_mocks.expectCmd("app", "wait", "consent-dev", "--operation", "--timeout", "900").
+		WithStderr("rpc error: code = Canceled desc = context canceled").Exits(20).Once()
+
+	err := _argocd.sync("consent-dev", SyncOptions{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to wait for in-progress operation on consent-dev to complete (timeout 900 seconds)")
+}
+
+func Test_sync_OtherErrorIsNotTreatedAsConflict(t *testing.T) {
+	_mocks := setupMocks(t)
+	_argocd := _mocks.argocd
+
+	_mocks.expectCmd("app", "sync", "consent-dev", "--retry-limit", "4", "--prune", "--timeout", "900").
+		WithStderr("rpc error: code = PermissionDenied desc = permission denied").Exits(20).Once()
+
+	err := _argocd.sync("consent-dev", SyncOptions{})
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "timed out")
 }
 
 type mocks struct {

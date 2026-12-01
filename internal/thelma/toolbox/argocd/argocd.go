@@ -61,6 +61,10 @@ const retryMaxDelay = time.Minute
 // retryAttempts max number of attempts to run a failed ArgoCD cli command
 const retryAttempts = 4
 
+// syncConflictError is the error that ArgoCD returns when a sync starts while another operation is in progress
+// for the same app. ArgoCD permits only one operation for each app at a time.
+const syncConflictError = "another operation is already in progress"
+
 // unretryableErrors holds list of errors that indicate a failed ArgoCD cli command should NOT be re-run
 var unretryableErrors = []*regexp.Regexp{
 	// don't retry commands that fail with a timeout error, whatever we were waiting for (sync to finish, app to
@@ -73,6 +77,9 @@ var unretryableErrors = []*regexp.Regexp{
 	// that they explicitly aren't authorized. Failing fast makes the UX better -- otherwise it can take up to
 	// a minute for retries to run out.
 	regexp.MustCompile(regexp.QuoteMeta("rpc error: code = PermissionDenied")),
+	// don't retry a sync that fails because another operation is in progress. The sync function waits for the
+	// operation to end and then tries again, which is better than a fixed number of retries.
+	regexp.MustCompile(regexp.QuoteMeta(syncConflictError)),
 }
 
 // SyncOptions options for an ArgoCD sync operation
@@ -136,7 +143,15 @@ type argocdConfig struct {
 	DiffRetryInterval time.Duration `default:"5s"`
 
 	// WaitInProgressOperationTimeoutSeconds how long to wait for an in-progress sync operation to complete before attempting our own sync
-	WaitInProgressOperationTimeoutSeconds int `default:"300"`
+	WaitInProgressOperationTimeoutSeconds int `default:"900"`
+
+	// SyncConflictTimeoutSeconds how long to keep trying a sync that fails because another operation is in progress.
+	// Thelma waits for the other operation to end before each new try.
+	SyncConflictTimeoutSeconds int `default:"900"`
+
+	// SyncConflictRetryInterval how long to pause before a new sync try, after a sync fails because another operation
+	// is in progress
+	SyncConflictRetryInterval time.Duration `default:"10s"`
 
 	// SyncTimeoutSeconds timeout for sync operations
 	SyncTimeoutSeconds int `default:"900"`
@@ -517,7 +532,7 @@ func (a *argocd) hasLegacyConfigsApp(release terra.Release) (bool, error) {
 func (a *argocd) waitForInProgressSyncToComplete(appName string) error {
 	log.Debug().Msgf("Waiting up to %d seconds for in-progress sync operations on %s to complete", a.cfg.WaitInProgressOperationTimeoutSeconds, appName)
 
-	return a.runCommandWithRetries([]string{
+	err := a.runCommandWithRetries([]string{
 		"app",
 		"wait",
 		appName,
@@ -525,6 +540,10 @@ func (a *argocd) waitForInProgressSyncToComplete(appName string) error {
 		"--timeout",
 		fmt.Sprintf("%d", a.cfg.WaitInProgressOperationTimeoutSeconds),
 	})
+	if err != nil {
+		return errors.Wrapf(err, "failed to wait for in-progress operation on %s to complete (timeout %d seconds)", appName, a.cfg.WaitInProgressOperationTimeoutSeconds)
+	}
+	return nil
 }
 
 func (a *argocd) sync(appName string, opts SyncOptions) error {
@@ -545,7 +564,7 @@ func (a *argocd) sync(appName string, opts SyncOptions) error {
 		args = append(args, "--label", joinSelector(opts.OnlyLabels))
 	}
 
-	err := a.runCommandWithRetries(args)
+	err := a.syncWithConflictRetries(appName, args)
 	if err == nil {
 		return nil
 	}
@@ -557,6 +576,40 @@ func (a *argocd) sync(appName string, opts SyncOptions) error {
 	}
 
 	return err
+}
+
+// syncWithConflictRetries runs the sync command. If the sync fails because another operation is in progress for the
+// same app, it waits for that operation to end and then tries the sync again. It stops when the sync is successful,
+// when the sync fails for a different reason, or when SyncConflictTimeoutSeconds ends.
+//
+// Thelma checks the time limit only before each wait, so a sync can continue past the limit by one wait period
+// (WaitInProgressOperationTimeoutSeconds) plus one sync.
+func (a *argocd) syncWithConflictRetries(appName string, args []string) error {
+	deadline := time.Now().Add(time.Duration(a.cfg.SyncConflictTimeoutSeconds) * time.Second)
+
+	for attempt := 1; ; attempt++ {
+		err := a.runCommandWithRetries(args)
+		if err == nil || !isSyncConflictError(err) {
+			return err
+		}
+
+		if !time.Now().Before(deadline) {
+			return errors.Wrapf(err, "timed out after %d seconds waiting for another operation on %s to complete so that sync could start", a.cfg.SyncConflictTimeoutSeconds, appName)
+		}
+
+		log.Warn().Str("app", appName).Int("attempt", attempt).Msgf("Another operation is in progress for %s, will wait for it to complete and sync again", appName)
+		if err := a.waitForInProgressSyncToComplete(appName); err != nil {
+			return err
+		}
+		// pause before the new try, so that a wait that returns immediately cannot cause a fast loop
+		time.Sleep(a.cfg.SyncConflictRetryInterval)
+	}
+}
+
+// isSyncConflictError returns true if the error indicates that a sync failed because another operation is in
+// progress for the same app
+func isSyncConflictError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), syncConflictError)
 }
 
 func (a *argocd) diffWithRetries(appName string, opts SyncOptions) (hasDifferences bool, err error) {
