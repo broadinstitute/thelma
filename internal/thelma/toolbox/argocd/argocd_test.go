@@ -1,6 +1,7 @@
 package argocd
 
 import (
+	"context"
 	"github.com/broadinstitute/thelma/internal/thelma/app/config"
 	statemocks "github.com/broadinstitute/thelma/internal/thelma/state/api/terra/mocks"
 	"github.com/broadinstitute/thelma/internal/thelma/utils/shell"
@@ -218,6 +219,40 @@ func Test_sync_ConflictTimeoutDuringPause(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "timed out after 1 seconds waiting for another operation on consent-dev to complete")
 	assert.Less(t, time.Since(start), 10*time.Second, "pause must not continue past the limit")
+}
+
+func Test_sync_ConflictThenTransportErrorDoesNotRetryPastLimit(t *testing.T) {
+	_mocks := setupMocks(t)
+	_argocd := _mocks.argocd
+	_argocd.cfg.SyncConflictRetryInterval = 0
+	_argocd.cfg.SyncConflictTimeoutSeconds = 1
+
+	_mocks.expectCmd("app", "sync", "consent-dev", "--retry-limit", "4", "--prune", "--timeout", "900").
+		WithStderr(syncConflictStderr).Exits(20).Once()
+	_mocks.expectCmd("app", "wait", "consent-dev", "--operation", "--timeout", "900").Once()
+	// the second sync starts before the limit, but fails with a retryable transport error. The retry backoff
+	// (10 seconds) is longer than the limit, so no third sync is expected.
+	_mocks.expectCmd("app", "sync", "consent-dev", "--retry-limit", "4", "--prune", "--timeout", "900").
+		WithStderr("rpc error: code = Unavailable desc = connection refused").Exits(20).Once()
+
+	start := time.Now()
+	err := _argocd.sync("consent-dev", SyncOptions{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "timed out after 1 seconds waiting for another operation on consent-dev to complete")
+	assert.Contains(t, err.Error(), "connection refused")
+	assert.Less(t, time.Since(start), 5*time.Second, "retry backoff must not continue past the limit")
+}
+
+func Test_runCommandWithRetriesContext_DoesNotStartAfterContextEnds(t *testing.T) {
+	_mocks := setupMocks(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	// no command is expected
+	err := _mocks.argocd.runCommandWithRetriesContext(ctx, []string{"app", "sync", "consent-dev"})
+	var stopped *retriesStoppedError
+	require.ErrorAs(t, err, &stopped)
+	assert.ErrorIs(t, stopped.lastErr, context.Canceled)
 }
 
 func Test_sync_ConflictWaitTimeout(t *testing.T) {

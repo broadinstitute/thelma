@@ -2,6 +2,7 @@ package argocd
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"github.com/avast/retry-go"
 	"github.com/broadinstitute/thelma/internal/thelma/app/credentials"
@@ -582,16 +583,30 @@ func (a *argocd) sync(appName string, opts SyncOptions) error {
 // same app, it waits for that operation to end and then tries the sync again. It stops when the sync is successful,
 // when the sync fails for a different reason, or when SyncConflictTimeoutSeconds ends.
 //
-// Thelma never starts a new sync after the limit ends. But the limit does not stop a wait that is in progress, so a
+// Thelma never starts a new sync after the limit ends. This includes the retries of a sync that fails with a
+// retryable error, such as a transport error. But the limit does not stop a sync or a wait that is in progress, so a
 // wait can continue past the limit by up to one wait period (WaitInProgressOperationTimeoutSeconds).
 func (a *argocd) syncWithConflictRetries(appName string, args []string) error {
 	deadline := time.Now().Add(time.Duration(a.cfg.SyncConflictTimeoutSeconds) * time.Second)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+
 	timeoutErr := func(err error) error {
 		return errors.Wrapf(err, "timed out after %d seconds waiting for another operation on %s to complete so that sync could start", a.cfg.SyncConflictTimeoutSeconds, appName)
 	}
 
 	for attempt := 1; ; attempt++ {
-		err := a.runCommandWithRetries(args)
+		var err error
+		if attempt == 1 {
+			// the limit applies only after a conflict, so the first sync is not bound by it
+			err = a.runCommandWithRetries(args)
+		} else {
+			err = a.runCommandWithRetriesContext(ctx, args)
+		}
+		var stopped *retriesStoppedError
+		if errors.As(err, &stopped) {
+			return timeoutErr(stopped.lastErr)
+		}
 		if err == nil || !isSyncConflictError(err) {
 			return err
 		}
@@ -765,11 +780,35 @@ func isRetryableError(err error) bool {
 	return true
 }
 
+// retriesStoppedError is returned by runCommandWithRetriesContext if the context ends before the command succeeds or
+// fails with an error that is not retryable
+type retriesStoppedError struct {
+	// lastErr is the error from the last try of the command, or the context error if no try ran
+	lastErr error
+}
+
+func (e *retriesStoppedError) Error() string {
+	return fmt.Sprintf("stopped retries because the time limit ended: %v", e.lastErr)
+}
+
 func (a *argocd) runCommandWithRetries(args []string, options ...shell.RunOption) error {
-	return retry.Do(
+	return a.runCommandWithRetriesContext(context.Background(), args, options...)
+}
+
+// runCommandWithRetriesContext runs the command with retries. After ctx ends, it does not start a new try and does
+// not pause between tries; in that case it returns a *retriesStoppedError. A try that started before ctx ended runs
+// to the end.
+func (a *argocd) runCommandWithRetriesContext(ctx context.Context, args []string, options ...shell.RunOption) error {
+	var lastTryErr error
+	err := retry.Do(
 		func() error {
-			return a.runCommandOnce(args, options...)
+			if ctx.Err() != nil {
+				return retry.Unrecoverable(ctx.Err())
+			}
+			lastTryErr = a.runCommandOnce(args, options...)
+			return lastTryErr
 		},
+		retry.Context(ctx),
 		retry.RetryIf(isRetryableError),
 		retry.Delay(retryBaseInterval),
 		retry.DelayType(retry.BackOffDelay),
@@ -779,6 +818,14 @@ func (a *argocd) runCommandWithRetries(args []string, options ...shell.RunOption
 			log.Debug().Err(err).Msgf("argocd cli command failed, will retry up to %d times", retryAttempts)
 		}),
 	)
+	// if ctx ended while the command could still be retried, report that the retries stopped
+	if err != nil && ctx.Err() != nil && (lastTryErr == nil || isRetryableError(lastTryErr)) {
+		if lastTryErr == nil {
+			lastTryErr = ctx.Err()
+		}
+		return &retriesStoppedError{lastErr: lastTryErr}
+	}
+	return err
 }
 
 func (a *argocd) runCommandOnce(args []string, options ...shell.RunOption) error {
