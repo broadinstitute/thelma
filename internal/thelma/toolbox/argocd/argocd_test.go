@@ -187,6 +187,22 @@ func Test_sync_WaitsForConflictingOperationAndRetries(t *testing.T) {
 	require.NoError(t, _argocd.sync("consent-dev", SyncOptions{}))
 }
 
+func Test_sync_ConflictLimitStartsAtFirstConflict(t *testing.T) {
+	_mocks := setupMocks(t)
+	_argocd := _mocks.argocd
+	_argocd.cfg.SyncConflictRetryInterval = 0
+	_argocd.cfg.SyncConflictTimeoutSeconds = 2
+
+	// the first sync takes longer than the limit before it fails with the conflict. The limit must start at the
+	// conflict, so Thelma still waits and syncs again.
+	_mocks.expectCmd("app", "sync", "consent-dev", "--retry-limit", "4", "--prune", "--timeout", "900").
+		WithStderr(syncConflictStderr).Exits(20).After(3 * time.Second)
+	_mocks.expectCmd("app", "wait", "consent-dev", "--operation", "--timeout", "900").Once()
+	_mocks.expectCmd("app", "sync", "consent-dev", "--retry-limit", "4", "--prune", "--timeout", "900").Once()
+
+	require.NoError(t, _argocd.sync("consent-dev", SyncOptions{}))
+}
+
 func Test_sync_ConflictTimeout(t *testing.T) {
 	_mocks := setupMocks(t)
 	_argocd := _mocks.argocd
@@ -207,7 +223,8 @@ func Test_sync_ConflictTimeoutDuringPause(t *testing.T) {
 	_argocd := _mocks.argocd
 	// the pause is longer than the limit, so the limit ends during the pause
 	_argocd.cfg.SyncConflictRetryInterval = time.Hour
-	_argocd.cfg.SyncConflictTimeoutSeconds = 1
+	// use a limit that is long enough for the mock calls on a slow machine
+	_argocd.cfg.SyncConflictTimeoutSeconds = 5
 
 	_mocks.expectCmd("app", "sync", "consent-dev", "--retry-limit", "4", "--prune", "--timeout", "900").
 		WithStderr(syncConflictStderr).Exits(20).Once()
@@ -217,15 +234,16 @@ func Test_sync_ConflictTimeoutDuringPause(t *testing.T) {
 	start := time.Now()
 	err := _argocd.sync("consent-dev", SyncOptions{})
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "timed out after 1 seconds waiting for another operation on consent-dev to complete")
-	assert.Less(t, time.Since(start), 10*time.Second, "pause must not continue past the limit")
+	assert.Contains(t, err.Error(), "timed out after 5 seconds waiting for another operation on consent-dev to complete")
+	assert.Less(t, time.Since(start), 30*time.Second, "pause must not continue past the limit")
 }
 
 func Test_sync_ConflictThenTransportErrorDoesNotRetryPastLimit(t *testing.T) {
 	_mocks := setupMocks(t)
 	_argocd := _mocks.argocd
 	_argocd.cfg.SyncConflictRetryInterval = 0
-	_argocd.cfg.SyncConflictTimeoutSeconds = 1
+	// use a limit that is long enough for the mock calls on a slow machine, but shorter than the retry backoff
+	_argocd.cfg.SyncConflictTimeoutSeconds = 5
 
 	_mocks.expectCmd("app", "sync", "consent-dev", "--retry-limit", "4", "--prune", "--timeout", "900").
 		WithStderr(syncConflictStderr).Exits(20).Once()
@@ -238,9 +256,31 @@ func Test_sync_ConflictThenTransportErrorDoesNotRetryPastLimit(t *testing.T) {
 	start := time.Now()
 	err := _argocd.sync("consent-dev", SyncOptions{})
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "timed out after 1 seconds waiting for another operation on consent-dev to complete")
+	assert.Contains(t, err.Error(), "timed out after 5 seconds waiting for another operation on consent-dev to complete")
 	assert.Contains(t, err.Error(), "connection refused")
-	assert.Less(t, time.Since(start), 5*time.Second, "retry backoff must not continue past the limit")
+	assert.Less(t, time.Since(start), 9*time.Second, "retry backoff must not continue past the limit")
+}
+
+func Test_sync_ConflictWaitTransportErrorDoesNotRetryPastLimit(t *testing.T) {
+	_mocks := setupMocks(t)
+	_argocd := _mocks.argocd
+	_argocd.cfg.SyncConflictRetryInterval = 0
+	// use a limit that is long enough for the mock calls on a slow machine, but shorter than the retry backoff
+	_argocd.cfg.SyncConflictTimeoutSeconds = 5
+
+	_mocks.expectCmd("app", "sync", "consent-dev", "--retry-limit", "4", "--prune", "--timeout", "900").
+		WithStderr(syncConflictStderr).Exits(20).Once()
+	// the wait fails with a retryable transport error. The retry backoff (10 seconds) is longer than the limit, so
+	// no second wait is expected.
+	_mocks.expectCmd("app", "wait", "consent-dev", "--operation", "--timeout", "900").
+		WithStderr("rpc error: code = Unavailable desc = connection refused").Exits(20).Once()
+
+	start := time.Now()
+	err := _argocd.sync("consent-dev", SyncOptions{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "timed out after 5 seconds waiting for another operation on consent-dev to complete")
+	assert.Contains(t, err.Error(), "connection refused")
+	assert.Less(t, time.Since(start), 9*time.Second, "wait retries must not continue past the limit")
 }
 
 func Test_runCommandWithRetriesContext_DoesNotStartAfterContextEnds(t *testing.T) {

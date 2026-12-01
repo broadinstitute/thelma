@@ -531,9 +531,15 @@ func (a *argocd) hasLegacyConfigsApp(release terra.Release) (bool, error) {
 }
 
 func (a *argocd) waitForInProgressSyncToComplete(appName string) error {
+	return a.waitForInProgressSyncToCompleteContext(context.Background(), appName)
+}
+
+// waitForInProgressSyncToCompleteContext is like waitForInProgressSyncToComplete, but it does not start a new try of
+// the wait after ctx ends. In that case the returned error wraps a *retriesStoppedError.
+func (a *argocd) waitForInProgressSyncToCompleteContext(ctx context.Context, appName string) error {
 	log.Debug().Msgf("Waiting up to %d seconds for in-progress sync operations on %s to complete", a.cfg.WaitInProgressOperationTimeoutSeconds, appName)
 
-	err := a.runCommandWithRetries([]string{
+	err := a.runCommandWithRetriesContext(ctx, []string{
 		"app",
 		"wait",
 		appName,
@@ -583,10 +589,16 @@ func (a *argocd) sync(appName string, opts SyncOptions) error {
 // same app, it waits for that operation to end and then tries the sync again. It stops when the sync is successful,
 // when the sync fails for a different reason, or when SyncConflictTimeoutSeconds ends.
 //
-// Thelma never starts a new sync after the limit ends. This includes the retries of a sync that fails with a
-// retryable error, such as a transport error. But the limit does not stop a sync or a wait that is in progress, so a
-// wait can continue past the limit by up to one wait period (WaitInProgressOperationTimeoutSeconds).
+// The limit starts at the first conflict, so it measures only the time spent on other operations. After the limit
+// ends, Thelma does not start a new sync or a new wait, and does not retry one that failed with a retryable error,
+// such as a transport error. But the limit does not stop a sync or a wait that is in progress, so a wait can continue
+// past the limit by up to one wait period (WaitInProgressOperationTimeoutSeconds).
 func (a *argocd) syncWithConflictRetries(appName string, args []string) error {
+	err := a.runCommandWithRetries(args)
+	if err == nil || !isSyncConflictError(err) {
+		return err
+	}
+
 	deadline := time.Now().Add(time.Duration(a.cfg.SyncConflictTimeoutSeconds) * time.Second)
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
@@ -595,28 +607,18 @@ func (a *argocd) syncWithConflictRetries(appName string, args []string) error {
 		return errors.Wrapf(err, "timed out after %d seconds waiting for another operation on %s to complete so that sync could start", a.cfg.SyncConflictTimeoutSeconds, appName)
 	}
 
+	// at the start of each loop, err is the conflict error from the last sync
 	for attempt := 1; ; attempt++ {
-		var err error
-		if attempt == 1 {
-			// the limit applies only after a conflict, so the first sync is not bound by it
-			err = a.runCommandWithRetries(args)
-		} else {
-			err = a.runCommandWithRetriesContext(ctx, args)
-		}
-		var stopped *retriesStoppedError
-		if errors.As(err, &stopped) {
-			return timeoutErr(stopped.lastErr)
-		}
-		if err == nil || !isSyncConflictError(err) {
-			return err
-		}
-
 		if !time.Now().Before(deadline) {
 			return timeoutErr(err)
 		}
 
 		log.Warn().Str("app", appName).Int("attempt", attempt).Msgf("Another operation is in progress for %s, will wait for it to complete and sync again", appName)
-		if waitErr := a.waitForInProgressSyncToComplete(appName); waitErr != nil {
+		if waitErr := a.waitForInProgressSyncToCompleteContext(ctx, appName); waitErr != nil {
+			var stopped *retriesStoppedError
+			if errors.As(waitErr, &stopped) {
+				return timeoutErr(stopped.lastErr)
+			}
 			return waitErr
 		}
 
@@ -629,6 +631,15 @@ func (a *argocd) syncWithConflictRetries(appName string, args []string) error {
 		time.Sleep(min(a.cfg.SyncConflictRetryInterval, remaining))
 		if !time.Now().Before(deadline) {
 			return timeoutErr(err)
+		}
+
+		err = a.runCommandWithRetriesContext(ctx, args)
+		var stopped *retriesStoppedError
+		if errors.As(err, &stopped) {
+			return timeoutErr(stopped.lastErr)
+		}
+		if err == nil || !isSyncConflictError(err) {
+			return err
 		}
 	}
 }
