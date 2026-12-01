@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"testing"
+	"time"
 )
 
 const fakeArgocdHost = "fake-argo.com"
@@ -200,6 +201,25 @@ func Test_sync_ConflictTimeout(t *testing.T) {
 	assert.Contains(t, err.Error(), "another operation is already in progress")
 }
 
+func Test_sync_ConflictTimeoutDuringPause(t *testing.T) {
+	_mocks := setupMocks(t)
+	_argocd := _mocks.argocd
+	// the pause is longer than the limit, so the limit ends during the pause
+	_argocd.cfg.SyncConflictRetryInterval = time.Hour
+	_argocd.cfg.SyncConflictTimeoutSeconds = 1
+
+	_mocks.expectCmd("app", "sync", "consent-dev", "--retry-limit", "4", "--prune", "--timeout", "900").
+		WithStderr(syncConflictStderr).Exits(20).Once()
+	_mocks.expectCmd("app", "wait", "consent-dev", "--operation", "--timeout", "900").Once()
+	// no second sync is expected: Thelma must not start a sync after the limit ends
+
+	start := time.Now()
+	err := _argocd.sync("consent-dev", SyncOptions{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "timed out after 1 seconds waiting for another operation on consent-dev to complete")
+	assert.Less(t, time.Since(start), 10*time.Second, "pause must not continue past the limit")
+}
+
 func Test_sync_ConflictWaitTimeout(t *testing.T) {
 	_mocks := setupMocks(t)
 	_argocd := _mocks.argocd
@@ -258,6 +278,9 @@ func setupMocks(t *testing.T) *mocks {
 	require.NoError(t, err)
 
 	mockRunner := shell.DefaultMockRunner()
+	mockRunner.Test(t)
+	// fail the test if an expected command did not run
+	t.Cleanup(func() { mockRunner.AssertExpectations(t) })
 
 	var cfg argocdConfig
 	err = testConfig.Unmarshal(configPrefix, &cfg)

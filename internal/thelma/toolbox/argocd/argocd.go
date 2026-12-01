@@ -582,10 +582,13 @@ func (a *argocd) sync(appName string, opts SyncOptions) error {
 // same app, it waits for that operation to end and then tries the sync again. It stops when the sync is successful,
 // when the sync fails for a different reason, or when SyncConflictTimeoutSeconds ends.
 //
-// Thelma checks the time limit only before each wait, so a sync can continue past the limit by one wait period
-// (WaitInProgressOperationTimeoutSeconds) plus one sync.
+// Thelma never starts a new sync after the limit ends. But the limit does not stop a wait that is in progress, so a
+// wait can continue past the limit by up to one wait period (WaitInProgressOperationTimeoutSeconds).
 func (a *argocd) syncWithConflictRetries(appName string, args []string) error {
 	deadline := time.Now().Add(time.Duration(a.cfg.SyncConflictTimeoutSeconds) * time.Second)
+	timeoutErr := func(err error) error {
+		return errors.Wrapf(err, "timed out after %d seconds waiting for another operation on %s to complete so that sync could start", a.cfg.SyncConflictTimeoutSeconds, appName)
+	}
 
 	for attempt := 1; ; attempt++ {
 		err := a.runCommandWithRetries(args)
@@ -594,15 +597,24 @@ func (a *argocd) syncWithConflictRetries(appName string, args []string) error {
 		}
 
 		if !time.Now().Before(deadline) {
-			return errors.Wrapf(err, "timed out after %d seconds waiting for another operation on %s to complete so that sync could start", a.cfg.SyncConflictTimeoutSeconds, appName)
+			return timeoutErr(err)
 		}
 
 		log.Warn().Str("app", appName).Int("attempt", attempt).Msgf("Another operation is in progress for %s, will wait for it to complete and sync again", appName)
-		if err := a.waitForInProgressSyncToComplete(appName); err != nil {
-			return err
+		if waitErr := a.waitForInProgressSyncToComplete(appName); waitErr != nil {
+			return waitErr
 		}
-		// pause before the new try, so that a wait that returns immediately cannot cause a fast loop
-		time.Sleep(a.cfg.SyncConflictRetryInterval)
+
+		// pause before the new try, so that a wait that returns immediately cannot cause a fast loop.
+		// Do not pause past the limit, and do not start a new sync after the limit ends.
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return timeoutErr(err)
+		}
+		time.Sleep(min(a.cfg.SyncConflictRetryInterval, remaining))
+		if !time.Now().Before(deadline) {
+			return timeoutErr(err)
+		}
 	}
 }
 
